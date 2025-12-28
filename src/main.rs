@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use futures_lite::StreamExt as _;
 use iroh::{EndpointAddr, protocol::Router};
@@ -9,18 +9,20 @@ use iroh_gossip::{
     Gossip, TopicId,
     api::{Event, GossipReceiver},
 };
-use tokio::fs;
-use tracing::error;
+use tokio::{fs, sync::mpsc};
+use tracing::{debug, error};
 
 use crate::{
     channel::{Message, MessageBody, MessageEnvelope, Ticket},
     command::Command,
     context::Context,
+    whisper::WhisperMessage,
 };
 
 mod channel;
 mod command;
 mod context;
+mod whisper;
 
 #[derive(Parser, Debug)]
 struct Args {
@@ -93,11 +95,20 @@ async fn main() -> Result<()> {
             (ticket.topic, ticket.endpoints)
         }
     };
-    let (output_sender, output_receiver) = tokio::sync::mpsc::channel(8);
-    let (input_sender, input_receiver) = tokio::sync::mpsc::channel::<Command>(1);
-    let context = Context::new(&args, topic, endpoints, output_sender, input_sender).await?;
+    let (output_sender, output_receiver) = mpsc::channel(8);
+    let (input_sender, input_receiver) = mpsc::channel::<Command>(1);
+    let (whisper_sender, whisper_receiver) = mpsc::channel(64);
+    let context = Context::new(
+        &args,
+        topic,
+        endpoints,
+        output_sender,
+        input_sender,
+        whisper_sender,
+    )
+    .await?;
 
-    run(context, output_receiver, input_receiver).await?;
+    run(context, output_receiver, input_receiver, whisper_receiver).await?;
     Ok(())
 }
 
@@ -145,8 +156,9 @@ async fn download_ticket(context: Context, ticket: &str, output_file: Option<&st
 
 async fn run(
     context: Context,
-    output_sync: tokio::sync::mpsc::Receiver<String>,
-    mut input_receiver: tokio::sync::mpsc::Receiver<Command>,
+    output_sync: mpsc::Receiver<String>,
+    mut input_receiver: mpsc::Receiver<Command>,
+    whisper_receiver: mpsc::Receiver<WhisperMessage>,
 ) -> Result<()> {
     let endpoint = context.endpoint();
 
@@ -159,11 +171,12 @@ async fn run(
     let router = Router::builder(endpoint.clone())
         .accept(iroh_gossip::ALPN, gossip.clone())
         .accept(iroh_blobs::ALPN, blobs)
+        .accept(whisper::ALPN, context.whisper().clone())
         .spawn();
 
     let (sender, receiver) = start_chat(&context, gossip).await?;
 
-    tokio::spawn(message_loop(receiver, context.clone()));
+    tokio::spawn(message_loop(receiver, whisper_receiver, context.clone()));
 
     let mut line_reader = rustyline::DefaultEditor::new()?;
     let printer: Box<dyn rustyline::ExternalPrinter + Send> =
@@ -200,6 +213,15 @@ async fn run(
                 let data: Vec<u8> = message.sign_and_encode(endpoint.secret_key())?;
                 sender.broadcast(data.into()).await?;
             }
+            Command::PrivateMessage { message, to } => match context.peers().find_by_name(&to) {
+                Some(remote_id) => {
+                    let data: Vec<u8> = message.sign_and_encode(endpoint.secret_key())?;
+                    context.whisper().send(remote_id, data).await?;
+                }
+                None => {
+                    output!(context, "!! Peer {} - it's address not available", to);
+                }
+            },
             Command::Quit => {
                 output!(context, "!! Goodbye\n");
                 break;
@@ -242,62 +264,107 @@ async fn start_chat(
     Ok((sender, receiver))
 }
 
-async fn message_loop(mut receiver: GossipReceiver, context: Context) -> Result<()> {
+async fn process_gossip(event: Event, context: &Context) -> Result<()> {
     let directory = context.peers();
-    while let Some(event) = receiver.next().await {
-        let event = event?;
-        match event {
-            Event::Received(msg) => {
-                let (from, message) = match MessageEnvelope::decode_and_verify(&msg.content) {
-                    Ok(res) => res,
-                    Err(e) => {
-                        error!("Failed to decode message: {}", e);
-                        continue;
-                    }
-                };
-                match message.body {
-                    MessageBody::Message { text } => {
-                        let name = directory.friendly_name(&from);
-                        output!(context, "<< {}: {}", name, text);
-                    }
-                    MessageBody::Intro { name } => {
-                        let existing = directory.add_peer(from, name.clone());
-                        let short_id = from.fmt_short();
-                        if let Some(old_name) = existing {
-                            if *old_name != name {
-                                output!(
-                                    context,
-                                    "<< User {} changed name from {} to {}",
-                                    short_id,
-                                    old_name,
-                                    name
-                                );
-                            }
-                        } else {
-                            output!(context, "<< User {} joined with name {}", short_id, name);
+    match event {
+        Event::Received(msg) => {
+            let (from, message) = MessageEnvelope::decode_and_verify(&msg.content)?;
+            match message.body {
+                MessageBody::Message { text } => {
+                    let name = directory.friendly_name(&from);
+                    output!(context, "<< {}: {}", name, text);
+                }
+                MessageBody::Intro { name } => {
+                    let existing = directory.add_peer(from, name.clone());
+                    let short_id = from.fmt_short();
+                    if let Some(old_name) = existing {
+                        if *old_name != name {
+                            output!(
+                                context,
+                                "<< User {} changed name from {} to {}",
+                                short_id,
+                                old_name,
+                                name
+                            );
                         }
+                    } else {
+                        output!(context, "<< User {} joined with name {}", short_id, name);
                     }
                 }
             }
-            Event::NeighborUp(id) => {
-                output!(context, "<< New user {} just joined", id.fmt_short());
-                let intro = Message::new_intro(context.identity().into());
-                context.send_message(intro).await;
-            }
-            Event::NeighborDown(id) => {
-                let name = directory.friendly_name(&id);
-                output!(context, "<< User {} just left", name);
-            }
-            Event::Lagged => {
-                output!(context, "<< Lagged - some messages were lost");
-            }
+        }
+        Event::NeighborUp(id) => {
+            output!(context, "<< New user {} just joined", id.fmt_short());
+            let intro = Message::new_intro(context.identity().into());
+            context.send_message(intro).await;
+        }
+        Event::NeighborDown(id) => {
+            let name = directory.friendly_name(&id);
+            output!(context, "<< User {} just left", name);
+        }
+        Event::Lagged => {
+            output!(context, "<< Lagged - some messages were lost");
         }
     }
     Ok(())
 }
 
+async fn process_whisper(event: WhisperMessage, context: &Context) -> Result<()> {
+    let (from, message) = MessageEnvelope::decode_and_verify(&event.data)?;
+    if event.from != from {
+        bail!("Whisper from wrong user - connection remote_id different from message sender id");
+    }
+    match message.body {
+        MessageBody::Message { text } => {
+            let name = context.peers().friendly_name(&from);
+            output!(context, "<< PRIVATE {}: {}", name, text);
+        }
+        _ => debug!("Ignoring non-message whispers"),
+    }
+    Ok(())
+}
+async fn message_loop(
+    mut receiver: GossipReceiver,
+    mut whisper_receiver: mpsc::Receiver<WhisperMessage>,
+    context: Context,
+) -> Result<()> {
+    loop {
+        tokio::select! {
+            gossip_event = receiver.next() => {
+                match gossip_event {
+                    Some(Ok(event)) => {process_gossip(event, &context)
+                    .await
+                    .inspect_err(|e| error!("Failed to process gossip {e}"))
+                    .ok();},
+                    Some(Err(e)) => {error!("Failed to process gossip: {e}");
+                    break},
+                    None => {debug!("Gossip stream closed, leaving message loop"); break},
+                }
+            }
+            whisper_event = whisper_receiver.recv() => {
+                match whisper_event {
+                    Some(event) => {process_whisper(event, &context)
+                    .await
+                    .inspect_err(|e| error!("Failed to process whisper {e}"))
+                    .ok();},
+                    None => { debug!("Whisper channel closed, leaving message loop"); break},
+                }
+            }
+        }
+    }
+
+    // while let Some(event) = receiver.next().await {
+    //     let event = event?;
+    //     process_gossip(event, &context)
+    //         .await
+    //         .inspect_err(|e| error!("Failed to process gossip {e}"))
+    //         .ok();
+    // }
+    Ok(())
+}
+
 fn output_loop(
-    mut output_receiver: tokio::sync::mpsc::Receiver<String>,
+    mut output_receiver: mpsc::Receiver<String>,
     mut printer: Box<dyn rustyline::ExternalPrinter>,
 ) {
     while let Some(msg) = output_receiver.blocking_recv() {
@@ -308,10 +375,7 @@ fn output_loop(
     }
 }
 
-fn input_loop(
-    sender: tokio::sync::mpsc::Sender<Command>,
-    mut rl: rustyline::DefaultEditor,
-) -> Result<()> {
+fn input_loop(sender: mpsc::Sender<Command>, mut rl: rustyline::DefaultEditor) -> Result<()> {
     use rustyline::error::ReadlineError;
 
     loop {

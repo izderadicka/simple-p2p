@@ -22,7 +22,12 @@ use iroh_gossip::TopicId;
 use tokio::fs;
 use tracing::error;
 
-use crate::{Args, channel::Message, command::Command};
+use crate::{
+    Args,
+    channel::Message,
+    command::Command,
+    whisper::{Whisper, WhisperMessage},
+};
 
 #[derive(Clone)]
 pub struct PeersDirectory {
@@ -157,6 +162,7 @@ impl Context {
         topic_endpoints: Vec<EndpointAddr>,
         output_sender: tokio::sync::mpsc::Sender<String>,
         input_sender: tokio::sync::mpsc::Sender<Command>,
+        whisper_sender: tokio::sync::mpsc::Sender<WhisperMessage>,
     ) -> Result<Self> {
         let peers = PeersDirectory::new();
         let store = init_store(&args.data_dir, &args.identity).await?;
@@ -164,6 +170,7 @@ impl Context {
         let endpoint = init_endpoint(&args).await?;
 
         let downloader = store.downloader(&endpoint);
+        let whisper = Whisper::new(endpoint.clone(), whisper_sender);
         Ok(Context {
             inner: Arc::new(ContextInner {
                 peers,
@@ -176,6 +183,7 @@ impl Context {
                 data_dir: args.data_dir.clone(),
                 output_sender,
                 input_sender,
+                whisper,
             }),
         })
     }
@@ -237,6 +245,10 @@ impl Context {
     pub async fn send_message(&self, msg: Message) {
         self.send_command(Command::Message(msg)).await;
     }
+
+    pub fn whisper(&self) -> &Whisper {
+        &self.inner.whisper
+    }
 }
 
 struct ContextInner {
@@ -250,4 +262,5 @@ struct ContextInner {
     data_dir: PathBuf,
     output_sender: tokio::sync::mpsc::Sender<String>,
     input_sender: tokio::sync::mpsc::Sender<Command>,
+    whisper: Whisper,
 }

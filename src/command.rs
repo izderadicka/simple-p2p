@@ -12,6 +12,10 @@ pub enum Command {
         output_file: Option<String>,
     },
     Message(Message),
+    PrivateMessage {
+        message: Message,
+        to: String,
+    },
     Quit,
 }
 
@@ -42,6 +46,21 @@ impl FromStr for Command {
                 "#quit" | "#q" => Ok(Command::Quit),
                 cmd => bail!("Unknown command {cmd}"),
             }
+        } else if s.starts_with("@") {
+            let mut parts = s.splitn(2, ' ');
+            let to = parts.next().unwrap();
+            let to = to[1..].to_string();
+            if to.is_empty() {
+                bail!("Missing name part of private message");
+            }
+            let text = parts
+                .next()
+                .ok_or_else(|| anyhow!("Missing message text"))?
+                .to_string();
+            Ok(Command::PrivateMessage {
+                message: Message::new_message(text),
+                to,
+            })
         } else {
             Ok(Command::Message(Message::new_message(s)))
         }
