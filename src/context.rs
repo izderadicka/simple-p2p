@@ -4,30 +4,33 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
-    time::Duration,
+    vec,
 };
 
 use anyhow::Result;
-use iroh::{
-    Endpoint, EndpointAddr, PublicKey, RelayMode, SecretKey, discovery::mdns::MdnsDiscovery,
-};
-use iroh_blobs::store::{
-    GcConfig,
-    fs::{
-        FsStore,
-        options::{BatchOptions, InlineOptions, Options, PathOptions},
-    },
-};
+use iroh::{Endpoint, EndpointAddr, PublicKey};
+use iroh_blobs::store::fs::FsStore;
 use iroh_gossip::TopicId;
-use tokio::fs;
+use tokio::sync::mpsc;
 use tracing::error;
 
 use crate::{
-    Args,
-    channel::Message,
+    channel::{Message, Ticket},
     command::Command,
+    config::Args,
     whisper::{Whisper, WhisperMessage},
 };
+
+#[macro_export]
+macro_rules! output {
+    ($context:ident, $($arg:tt)*) => {
+        {
+        let msg = format!($($arg)*);
+        $context.print(msg).await;
+        }
+
+    };
+}
 
 #[derive(Clone)]
 pub struct PeersDirectory {
@@ -62,6 +65,10 @@ impl PeersDirectory {
             .unwrap_or_else(|| format!("[{short_id}]"));
         name
     }
+
+    pub fn peers(&self) -> Vec<PublicKey> {
+        self.inner.read().unwrap().peers.keys().cloned().collect()
+    }
 }
 
 struct PeersDirectoryInner {
@@ -92,64 +99,6 @@ impl PeersDirectoryInner {
     }
 }
 
-async fn init_store(data_dir: &Path, identity: &str) -> Result<FsStore> {
-    let path = data_dir.join(format!("store-{}", identity));
-    let options = Options {
-        path: PathOptions::new(&path),
-        inline: InlineOptions::default(),
-        batch: BatchOptions::default(),
-        gc: Some(GcConfig {
-            add_protected: None,
-            interval: Duration::from_secs(60),
-        }),
-    };
-    let store = FsStore::load_with_opts(path.join("store.db"), options).await?;
-    Ok(store)
-}
-
-async fn load_identity(data_dir: &Path, name: &str) -> Result<SecretKey> {
-    let file = data_dir.join(name).with_extension("id");
-    if fs::try_exists(&file).await? {
-        let key_data = fs::read(file).await?;
-        if key_data.len() != 32 {
-            anyhow::bail!("Secret key must be 32 bytes");
-        }
-        let key_ref: &[u8; 32] = key_data[..].try_into()?;
-        Ok(SecretKey::from_bytes(key_ref))
-    } else {
-        let key = SecretKey::generate(&mut rand::rng());
-        fs::write(&file, key.to_bytes()).await?;
-        Ok(key)
-    }
-}
-
-async fn init_endpoint(args: &Args) -> Result<Endpoint> {
-    let secret_key = load_identity(&args.data_dir, &args.identity).await?;
-
-    let mut builder = if args.disable_relays {
-        Endpoint::empty_builder(RelayMode::Disabled)
-    } else {
-        Endpoint::builder().relay_mode(RelayMode::Default)
-    };
-
-    builder = builder.secret_key(secret_key.clone());
-
-    if !args.disable_mdns {
-        let mdns = MdnsDiscovery::builder();
-        builder = builder.discovery(mdns);
-    }
-
-    if args.enable_dht {
-        let dht_discovery = iroh::discovery::pkarr::dht::DhtDiscovery::builder()
-            .secret_key(secret_key.clone())
-            .include_direct_addresses(args.disable_relays);
-        builder = builder.discovery(dht_discovery);
-    }
-
-    let endpoint = builder.bind().await?;
-    Ok(endpoint)
-}
-
 #[derive(Clone)]
 pub struct Context {
     inner: Arc<ContextInner>,
@@ -160,14 +109,15 @@ impl Context {
         args: &Args,
         topic_id: TopicId,
         topic_endpoints: Vec<EndpointAddr>,
-        output_sender: tokio::sync::mpsc::Sender<String>,
-        input_sender: tokio::sync::mpsc::Sender<Command>,
-        whisper_sender: tokio::sync::mpsc::Sender<WhisperMessage>,
+        output_sender: mpsc::Sender<String>,
+        input_sender: mpsc::Sender<Command>,
+        whisper_sender: mpsc::Sender<WhisperMessage>,
+        gossip_sender: mpsc::Sender<Vec<u8>>,
     ) -> Result<Self> {
         let peers = PeersDirectory::new();
-        let store = init_store(&args.data_dir, &args.identity).await?;
+        let store = args.init_store().await?;
 
-        let endpoint = init_endpoint(&args).await?;
+        let endpoint = args.init_endpoint().await?;
 
         let downloader = store.downloader(&endpoint);
         let whisper = Whisper::new(endpoint.clone(), whisper_sender);
@@ -184,8 +134,22 @@ impl Context {
                 output_sender,
                 input_sender,
                 whisper,
+                gossip_sender,
             }),
         })
+    }
+
+    pub fn ticket(&self, full: bool) -> Ticket {
+        let my_id = self.endpoint().id();
+        let mut endpoints: Vec<EndpointAddr> = vec![my_id.into()];
+        if full {
+            endpoints.extend(self.peers().peers().into_iter().take(5).map(|id| id.into()));
+        }
+        let ticket = Ticket {
+            topic: self.topic_id().clone(),
+            endpoints,
+        };
+        ticket
     }
 
     pub fn peers(&self) -> &PeersDirectory {
@@ -229,7 +193,7 @@ impl Context {
             .ok();
     }
 
-    pub fn input_sender(&self) -> tokio::sync::mpsc::Sender<Command> {
+    pub fn input_sender(&self) -> mpsc::Sender<Command> {
         self.inner.input_sender.clone()
     }
 
@@ -249,6 +213,14 @@ impl Context {
     pub fn whisper(&self) -> &Whisper {
         &self.inner.whisper
     }
+
+    pub async fn send_gossip(&self, data: Vec<u8>) -> Result<()> {
+        self.inner
+            .gossip_sender
+            .send(data)
+            .await
+            .map_err(Into::into)
+    }
 }
 
 struct ContextInner {
@@ -260,7 +232,8 @@ struct ContextInner {
     topic_endpoints: Vec<EndpointAddr>,
     identity: String,
     data_dir: PathBuf,
-    output_sender: tokio::sync::mpsc::Sender<String>,
-    input_sender: tokio::sync::mpsc::Sender<Command>,
+    output_sender: mpsc::Sender<String>,
+    input_sender: mpsc::Sender<Command>,
     whisper: Whisper,
+    gossip_sender: mpsc::Sender<Vec<u8>>,
 }
