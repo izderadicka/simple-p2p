@@ -1,3 +1,4 @@
 /target
 /test-data/*
 ~/test-data/audio.webm
+.vscode/
