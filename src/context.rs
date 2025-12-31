@@ -4,6 +4,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
+    time::Duration,
     vec,
 };
 
@@ -120,7 +121,12 @@ impl Context {
         let endpoint = args.init_endpoint().await?;
 
         let downloader = store.downloader(&endpoint);
-        let whisper = Whisper::new(endpoint.clone(), whisper_sender);
+        let whisper = Whisper::new(
+            endpoint.clone(),
+            whisper_sender,
+            Duration::from_secs(args.conn_timeout / 2),
+            100,
+        );
         Ok(Context {
             inner: Arc::new(ContextInner {
                 peers,

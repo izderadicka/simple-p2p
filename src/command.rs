@@ -192,7 +192,7 @@ async fn send_private_message(context: &Context, msg: Message, to: String) -> Re
     match context.peers().find_by_name(&to) {
         Some(remote_id) => {
             let data: Vec<u8> = msg.sign_and_encode(context.endpoint().secret_key())?;
-            context.whisper().send(remote_id, data).await?;
+            context.whisper().send(remote_id, &data).await?;
         }
         None => {
             output!(context, "!! Peer {} - it's address not available", to);

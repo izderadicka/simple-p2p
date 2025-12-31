@@ -3536,6 +3536,7 @@ dependencies = [
  "iroh",
  "iroh-blobs",
  "iroh-gossip",
+ "lru 0.16.2",
  "postcard",
  "rand 0.9.2",
  "rustyline",

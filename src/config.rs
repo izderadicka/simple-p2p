@@ -27,6 +27,8 @@ pub struct Args {
     pub enable_dht: bool,
     #[arg(long, help = "Disable public (number-0) relays", action = clap::ArgAction::SetTrue)]
     pub disable_relays: bool,
+    #[arg(long, help = "Connection timeout - seconds", default_value = "60")]
+    pub conn_timeout: u64,
     #[command(subcommand)]
     pub command: CliCommand,
 }
@@ -76,7 +78,11 @@ impl Args {
             Endpoint::builder().relay_mode(RelayMode::Default)
         };
 
-        builder = builder.secret_key(secret_key.clone());
+        let mut transport_config = iroh::endpoint::TransportConfig::default();
+        transport_config.max_idle_timeout(Some(Duration::from_secs(self.conn_timeout).try_into()?));
+        builder = builder
+            .secret_key(secret_key.clone())
+            .transport_config(transport_config);
 
         if !self.disable_mdns {
             let mdns = MdnsDiscovery::builder();
